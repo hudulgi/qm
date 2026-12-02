@@ -26,6 +26,9 @@ ORDER_DELAY = 0.5  # 주문 간 대기 시간 (초)
 REBALANCE_WAIT_TIME = 60  # 리밸런싱 매도 후 매수 대기 시간 (초)
 EXECUTION_LOG_FILE = "gem_execution_log.json"  # 실행 기록 파일
 BUFFER_RATIO = 0.99  # 매수 시 투자액 버퍼 비율 (99%, 1% 여유)
+BUY_PRICE_MAX_PREMIUM = 0.01  # 매도1호가가 현재가보다 이 비율 넘게 높으면 매도1호가 대신 현재가로 주문
+FILL_CHECK_TIMEOUT = 60  # 매수 체결 확인 최대 대기 시간 (초)
+FILL_CHECK_INTERVAL = 3  # 매수 체결 확인 간격 (초)
 LOG_DIR = "logs"  # 로그 디렉토리
 
 # 전역 로거
@@ -576,6 +579,64 @@ def get_current_price(kis, stock_code):
     return None
 
 
+def get_best_ask_price(kis, stock_code):
+    """
+    매도 1호가 조회 (재시도 로직 포함)
+
+    Args:
+        kis: PyKis 객체
+        stock_code: 종목코드
+
+    Returns:
+        int | None: 매도 1호가 (조회 실패 또는 매도호가 없음 시 None)
+    """
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            orderbook = kis.stock(stock_code).orderbook()
+            if not orderbook.asks:
+                return None
+            price = int(orderbook.ask_price.price)
+            return price if price > 0 else None
+        except Exception as e:
+            error_msg = str(e).lower()
+            network_errors = ['connection', 'timeout', 'remote', 'disconnect']
+            is_network_error = any(keyword in error_msg for keyword in network_errors)
+
+            if is_network_error and attempt < MAX_RETRIES:
+                logger.warning(f"[재시도 {attempt}/{MAX_RETRIES}] 호가 조회 오류 ({stock_code}): {e}")
+                time.sleep(RETRY_DELAY * attempt)
+            else:
+                logger.warning(f"{stock_code} 호가 조회 실패: {e}")
+                return None
+
+    return None
+
+
+def get_buy_order_price(kis, stock_code, current_price):
+    """
+    매수 지정가 결정: 매도1호가 (즉시 체결되도록).
+
+    현재가(직전 체결가)는 매수1호가와 같을 수 있어, 그대로 주문하면
+    LP 대기물량 뒤에 줄 서서 미체결될 수 있다.
+    매도1호가 조회 실패 또는 현재가 대비 BUY_PRICE_MAX_PREMIUM 초과 시 현재가 사용.
+
+    Args:
+        kis: PyKis 객체
+        stock_code: 종목코드
+        current_price: 현재가
+
+    Returns:
+        tuple: (주문가격, 매도1호가 또는 None)
+    """
+    best_ask = get_best_ask_price(kis, stock_code)
+    if best_ask and best_ask <= current_price * (1 + BUY_PRICE_MAX_PREMIUM):
+        return best_ask, best_ask
+
+    logger.warning(f"[주문가격] {stock_code} 매도1호가({f'{best_ask:,}원' if best_ask else '조회 실패'}) 사용 불가 "
+                   f"→ 현재가 {current_price:,}원으로 주문 (체결되지 않으면 {FILL_CHECK_TIMEOUT}초 후 취소)")
+    return current_price, best_ask
+
+
 def get_total_balance(kis):
     """
     총평가금액 조회 (재시도 로직 포함)
@@ -639,6 +700,137 @@ def get_available_cash(kis):
                 return None
 
     return None
+
+
+def fetch_order_status(kis, stock_code, order_number):
+    """
+    당일 주문체결 내역에서 특정 매수 주문의 체결 상태 조회 (KIS inquire-daily-ccld)
+
+    Args:
+        kis: PyKis 객체
+        stock_code: 종목코드
+        order_number: 주문번호
+
+    Returns:
+        dict | None: {'ordered', 'filled', 'remaining', 'rejected'} 수량 정보, 내역에 없으면 None
+    """
+    acct = kis.primary
+    today = datetime.now().strftime("%Y%m%d")
+
+    resp = kis.fetch(
+        "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
+        api="VTTC8001R" if kis.virtual else "TTTC8001R",
+        params={
+            "CANO": acct.number,
+            "ACNT_PRDT_CD": acct.code,
+            "INQR_STRT_DT": today,
+            "INQR_END_DT": today,
+            "SLL_BUY_DVSN_CD": "02",  # 매수
+            "INQR_DVSN": "00",
+            "PDNO": stock_code,
+            "CCLD_DVSN": "00",  # 전체 (체결 + 미체결)
+            "ORD_GNO_BRNO": "",
+            "ODNO": "",
+            "INQR_DVSN_3": "00",
+            "INQR_DVSN_1": "",
+            "CTX_AREA_FK100": "",
+            "CTX_AREA_NK100": "",
+        },
+    )
+
+    def to_int(value):
+        try:
+            return int(float(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    target_number = str(order_number).lstrip("0")
+    for item in resp.__data__.get("output1", []):
+        if str(item.get("odno", "")).lstrip("0") == target_number:
+            return {
+                'ordered': to_int(item.get("ord_qty")),
+                'filled': to_int(item.get("tot_ccld_qty")),
+                'remaining': to_int(item.get("rmn_qty")),
+                'rejected': to_int(item.get("rjct_qty")),
+            }
+
+    return None
+
+
+def wait_for_buy_fill(kis, stock_code, buy_order, order_qty):
+    """
+    매수 주문 체결 확인. 제한 시간 내 전량 체결되지 않으면 잔량을 취소한다.
+
+    Args:
+        kis: PyKis 객체
+        stock_code: 종목코드
+        buy_order: 매수 주문 객체 (KisOrder)
+        order_qty: 주문 수량
+
+    Returns:
+        tuple: (상태, 체결수량)
+            상태: 'filled'(전량 체결) | 'rejected'(거부) | 'partial'(일부 체결) |
+                  'unfilled'(미체결) | 'unknown'(체결 확인 실패)
+    """
+    order_number = getattr(buy_order, 'number', None)
+    if not order_number:
+        logger.warning("[체결 확인] 주문번호가 없어 체결 여부를 확인할 수 없습니다.")
+        return 'unknown', 0
+
+    logger.info(f"[체결 확인] 주문번호 {order_number} 체결 대기 (최대 {FILL_CHECK_TIMEOUT}초)...")
+
+    status = None
+    deadline = time.time() + FILL_CHECK_TIMEOUT
+
+    while True:
+        time.sleep(FILL_CHECK_INTERVAL)
+        try:
+            status = fetch_order_status(kis, stock_code, order_number) or status
+        except Exception as e:
+            logger.warning(f"[체결 확인] 주문체결 조회 오류: {e}")
+
+        if status:
+            if status['filled'] >= order_qty:
+                logger.info(f"[체결 완료] {status['filled']}/{order_qty}주 체결")
+                return 'filled', status['filled']
+            if status['rejected'] > 0:
+                logger.error(f"[주문 거부] 거부수량 {status['rejected']}주, 체결 {status['filled']}/{order_qty}주 "
+                             f"(거부 사유는 HTS/MTS 주문체결내역에서 확인)")
+                return ('partial' if status['filled'] > 0 else 'rejected'), status['filled']
+            if status['remaining'] == 0:
+                # 미체결 잔량 없이 종료됨 (취소 등)
+                logger.warning(f"[주문 종료] 체결 {status['filled']}/{order_qty}주, 잔량 없음 (취소 여부 확인 필요)")
+                return ('partial' if status['filled'] > 0 else 'unfilled'), status['filled']
+
+        if time.time() >= deadline:
+            break
+
+    # 제한 시간 내 전량 체결 확인 안 됨 → 미체결 주문이 남지 않도록 잔량 취소
+    if status is None:
+        logger.warning(f"[체결 확인 실패] 주문번호 {order_number}의 체결 내역을 조회하지 못했습니다 → 잔량 취소 시도")
+    else:
+        logger.warning(f"[미체결] {FILL_CHECK_TIMEOUT}초 내 전량 체결되지 않음: "
+                       f"체결 {status['filled']}/{order_qty}주, 미체결 {status['remaining']}주 → 잔량 취소")
+    try:
+        buy_order.cancel()
+        logger.info(f"[취소 완료] 주문번호 {order_number} 잔량 취소")
+    except Exception as e:
+        logger.error(f"[취소 실패] 주문번호 {order_number}: {e} (HTS/MTS에서 미체결 주문 확인 필요)")
+
+    # 취소 직전 체결분 반영
+    time.sleep(FILL_CHECK_INTERVAL)
+    try:
+        status = fetch_order_status(kis, stock_code, order_number) or status
+    except Exception as e:
+        logger.warning(f"[체결 확인] 취소 후 주문체결 조회 오류: {e}")
+
+    if status is None:
+        return 'unknown', 0
+
+    filled = status['filled']
+    if filled >= order_qty:
+        return 'filled', filled
+    return ('partial' if filled > 0 else 'unfilled'), filled
 
 
 def execute_rebalancing(kis, target_code, target_name, total_investment, is_virtual=False):
@@ -770,21 +962,24 @@ def execute_rebalancing(kis, target_code, target_name, total_investment, is_virt
         # 보유하지 않으면 전액 투자
         investment_amount = total_investment
 
+    # 주문가격 결정: 매도1호가로 지정가 주문 → 즉시 체결
+    order_price, best_ask = get_buy_order_price(kis, target_code, current_price)
+
     # 매수 수량 계산 (버퍼 적용으로 가격 변동 대비)
     safe_investment = int(investment_amount * BUFFER_RATIO)
-    buy_qty = int(safe_investment / current_price)
+    buy_qty = int(safe_investment / order_price)
 
     if buy_qty <= 0:
         if target_holding > 0:
             # 잔여 예수금이 1주 가격 미만 → 추가 매수 없이 정상 종료
-            logger.info(f"[알림] 잔여 예수금이 1주 가격({current_price:,}원) 미만이라 추가 매수하지 않습니다.")
+            logger.info(f"[알림] 잔여 예수금이 1주 가격({order_price:,}원) 미만이라 추가 매수하지 않습니다.")
             results['success'] = True
             return results
         logger.error(f"❌ 매수 수량이 0입니다. 투자액을 확인하세요.")
         return results
 
     logger.info(f"\n[매수] {target_code} ({target_name})")
-    logger.info(f"  현재가: {current_price:,}원")
+    logger.info(f"  현재가: {current_price:,}원, 매도1호가: {best_ask:,}원" if best_ask else f"  현재가: {current_price:,}원")
     if target_holding > 0:
         logger.info(f"  예수금: {investment_amount:,}원")
     else:
@@ -798,21 +993,20 @@ def execute_rebalancing(kis, target_code, target_name, total_investment, is_virt
                 logger.warning(f"[재시도 {attempt}/{MAX_RETRIES}]")
                 time.sleep(RETRY_DELAY * (attempt - 1))
             else:
-                logger.info(f"[매수] 지정가, 수량={buy_qty}주, 주문가격={current_price:,}원")
+                logger.info(f"[매수] 지정가, 수량={buy_qty}주, 주문가격={order_price:,}원")
 
             # 지정가 매수 주문
-            buy_order = kis.stock(target_code).buy(price=current_price, qty=buy_qty, condition=None, execution=None)
+            buy_order = kis.stock(target_code).buy(price=order_price, qty=buy_qty, condition=None, execution=None)
 
-            logger.info(f"[매수 성공] 주문번호: {buy_order.number if hasattr(buy_order, 'number') else 'N/A'}")
+            logger.info(f"[매수 접수] 주문번호: {buy_order.number if hasattr(buy_order, 'number') else 'N/A'}")
             results['buy_order'] = {
                 'code': target_code,
                 'name': target_name,
                 'qty': buy_qty,
-                'price': current_price,
-                'status': 'success',
+                'price': order_price,
+                'status': 'accepted',
                 'order': buy_order
             }
-            results['success'] = True
             break
 
         except Exception as e:
@@ -839,6 +1033,26 @@ def execute_rebalancing(kis, target_code, target_name, total_investment, is_virt
                     'status': 'failed',
                     'error': str(e)
                 }
+
+    # 주문 접수만으로는 성공 처리하지 않음: 전량 체결 확인 후에만 성공
+    # (재시도 루프 밖에서 확인 → 확인 과정의 오류로 중복 주문이 나가지 않도록)
+    buy_result = results['buy_order']
+    if buy_result and buy_result['status'] == 'accepted':
+        try:
+            fill_status, filled_qty = wait_for_buy_fill(kis, target_code, buy_result['order'], buy_qty)
+        except Exception as e:
+            logger.error(f"[체결 확인 오류] {e}")
+            fill_status, filled_qty = 'unknown', 0
+        buy_result['fill_status'] = fill_status
+        buy_result['filled_qty'] = filled_qty
+
+        if fill_status == 'filled':
+            buy_result['status'] = 'success'
+            results['success'] = True
+        else:
+            buy_result['status'] = 'failed'
+            logger.error(f"[매수 미완료] {target_code} ({target_name}): 상태={fill_status}, "
+                         f"체결 {filled_qty}/{buy_qty}주 → 실패로 기록되어 다음 실행 시 재시도됩니다.")
 
     return results
 
@@ -1014,7 +1228,11 @@ def main():
             buy_order = rebalance_results['buy_order']
             status_mark = "✅" if buy_order['status'] == 'success' else "❌"
             logger.info(f"\n매수 주문:")
-            logger.info(f"  {status_mark} {buy_order['code']} ({buy_order['name']}): {buy_order['qty']}주")
+            if 'filled_qty' in buy_order:
+                logger.info(f"  {status_mark} {buy_order['code']} ({buy_order['name']}): "
+                            f"{buy_order['filled_qty']}/{buy_order['qty']}주 체결 ({buy_order['fill_status']})")
+            else:
+                logger.info(f"  {status_mark} {buy_order['code']} ({buy_order['name']}): {buy_order['qty']}주")
 
         if rebalance_results['success']:
             logger.info(f"\n🎉 리밸런싱 성공!")

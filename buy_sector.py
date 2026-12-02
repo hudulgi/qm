@@ -27,7 +27,7 @@ import buy_gem
 from buy_gem import (
     MAX_RETRIES, RETRY_DELAY, ORDER_DELAY, REBALANCE_WAIT_TIME, BUFFER_RATIO,
     initialize_kis, calculate_total_return, get_current_holdings,
-    get_current_price, get_total_balance,
+    get_current_price, get_total_balance, get_buy_order_price, wait_for_buy_fill,
 )
 from utils.secret_loader import resolve_secret
 
@@ -109,7 +109,13 @@ def record_execution(picks, success):
 
 
 def order_with_retry(kis, code, name, side, qty, price=None):
-    """매수/매도 주문 (재시도 포함). side: 'buy'|'sell'. price=None이면 시장가 매도/현재가 매수 불가."""
+    """
+    매수/매도 주문 (재시도 포함). side: 'buy'|'sell'. 매도는 price=None이면 시장가.
+
+    Returns:
+        주문 객체 (접수 성공) 또는 None (접수 실패). 접수 성공이 체결을 의미하지는 않는다.
+    """
+    side_name = '매도' if side == 'sell' else '매수'
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             if attempt > 1:
@@ -121,14 +127,44 @@ def order_with_retry(kis, code, name, side, qty, price=None):
             else:
                 order = stock.buy(price=price, qty=qty, condition=None, execution=None)
             num = order.number if hasattr(order, 'number') else 'N/A'
-            logger.info(f"[{'매도' if side == 'sell' else '매수'} 성공] {code} ({name}) {qty}주, 주문번호: {num}")
-            return True
+            price_str = f" @{price:,}원" if price else ""
+            logger.info(f"[{side_name} 접수] {code} ({name}) {qty}주{price_str}, 주문번호: {num}")
+            return order
         except Exception as e:
             msg = str(e).lower()
             no_retry = ['잔고', '부족', '수량', '불가', '영업일', '장마감', '장종료', '장시작전', '매매거래정지']
             if any(k in msg for k in no_retry) or attempt == MAX_RETRIES:
-                logger.error(f"[{'매도' if side == 'sell' else '매수'} 실패] {code} ({name}): {e}")
-                return False
+                logger.error(f"[{side_name} 실패] {code} ({name}): {e}")
+                return None
+    return None
+
+
+def buy_and_confirm(kis, code, name, qty, fallback_price):
+    """
+    매도1호가 지정가 매수 후 체결 확인 (미체결 잔량은 buy_gem.wait_for_buy_fill이 취소).
+
+    Returns:
+        bool: 전량 체결 시 True. 실패로 기록되면 다음 실행 때 목표 대비 부족분만 다시 매수한다.
+    """
+    current_price = get_current_price(kis, code) or fallback_price
+    order_price, best_ask = get_buy_order_price(kis, code, current_price)
+
+    order = order_with_retry(kis, code, name, 'buy', qty, price=order_price)
+    if order is None:
+        return False
+
+    # 재시도 루프(order_with_retry) 밖에서 확인 → 확인 과정의 오류로 중복 주문이 나가지 않음
+    try:
+        status, filled = wait_for_buy_fill(kis, code, order, qty)
+    except Exception as e:
+        logger.error(f"[체결 확인 오류] {code} ({name}): {e}")
+        status, filled = 'unknown', 0
+
+    if status == 'filled':
+        return True
+
+    logger.error(f"[매수 미완료] {code} ({name}): 상태={status}, 체결 {filled}/{qty}주 "
+                 f"→ 실패로 기록되어 다음 실행 시 재시도됩니다.")
     return False
 
 
@@ -223,12 +259,12 @@ def main():
     success = True
     sold_any = False
     for code, name, qty in plan['sell_all']:
-        success &= order_with_retry(kis, code, name, 'sell', qty, price=None)  # 시장가
+        success &= order_with_retry(kis, code, name, 'sell', qty, price=None) is not None  # 시장가
         sold_any = True
         time.sleep(ORDER_DELAY)
     for code, name, price, held, target in plan['adjust']:
         if target < held:
-            success &= order_with_retry(kis, code, name, 'sell', held - target, price=None)
+            success &= order_with_retry(kis, code, name, 'sell', held - target, price=None) is not None
             sold_any = True
             time.sleep(ORDER_DELAY)
 
@@ -236,10 +272,10 @@ def main():
         logger.info(f"[대기] 매도 체결 대기 {REBALANCE_WAIT_TIME}초...")
         time.sleep(REBALANCE_WAIT_TIME)
 
+    # 매수: 매도1호가 지정가 + 체결 확인 (전량 체결된 경우에만 성공)
     for code, name, price, held, target in plan['adjust']:
         if target > held:
-            buy_price = get_current_price(kis, code) or price
-            success &= order_with_retry(kis, code, name, 'buy', target - held, price=buy_price)
+            success &= buy_and_confirm(kis, code, name, target - held, fallback_price=price)
             time.sleep(ORDER_DELAY)
 
     record_execution(pick_codes, success)
